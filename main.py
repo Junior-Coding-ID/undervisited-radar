@@ -1,24 +1,36 @@
 #!/usr/bin/env python3
-"""Undervisited Radar: rank the next Roblox breakout (make.fun).
+"""Undervisited Radar v2 — rank the next Roblox breakout (make.fun).
 
-Reads /input/<id>.in, writes /output/<id>.out as {"ranked": [...]}.
-Python 3.13 stdlib only. Deterministic: no randomness anywhere.
-Model: logistic regression on level/trend features (despiked series),
-continuous regime mixture + J(k) list-length optimizer (P(lulus bar)),
-two-stage empty-list gate with structural veto. Constants live in
-weights.json next to this file (fitted offline, never read from the kit).
-Env overrides (testing harness only; defaults are the contract paths):
-UV_INPUT_DIR, UV_OUTPUT_DIR, UV_WEIGHTS_PATH.
+Contract (kit competition.yaml / RULES.txt): the grader runs
+`python3 main.py` with NO arguments and NO stdin; each test stages
+exactly one file /input/<id>.in and expects /output/<id>.out.
+So when no case id is given on the command line, this program
+discovers it by listing the single *.in file in the input directory.
+An explicit <id> argument is still accepted as an override
+(for local harness runs).
+
+Output: {"ranked": [...]} — at most 10 game ids, all with
+visits < 25000, or an empty list when the week looks like a
+no-breakout week. Python 3.13 stdlib only, no network,
+fully deterministic (no randomness anywhere).
+
+Model (design fase2, locked): logistic regression over
+level/trend/quality features computed on a despiked daily-visits
+series, calibrated to a breakout probability p_g; a continuous
+regime mixture over the platform drift; a J(k) list-length
+optimizer maximising P(nDCG >= bar) over bars {0.2, 0.4, 0.6};
+a two-stage empty-list gate with a structural veto.
+All fitted constants live in weights.json next to this file.
+
+Test-only env overrides: UV_INPUT_DIR, UV_OUTPUT_DIR, UV_WEIGHTS_PATH.
 """
 import json
 import math
 import os
 import sys
 
-FEATS = ("z_last", "z_last3", "b_rob", "c_trend", "z_fav", "z_ses",
-         "z_rate", "age_z")
 BARS = (0.2, 0.4, 0.6)
-# Prior P(B) per regime (ChatGPT P1, final table): quiet 1..5, normal, viral.
+# Prior P(B = number of breakouts) per latent regime, from the design.
 PRIOR_B = {
     "quiet": {1: 0.15, 2: 0.30, 3: 0.30, 4: 0.20, 5: 0.05},
     "normal": {1: 0.02, 2: 0.02, 3: 0.03, 4: 0.18, 5: 0.18, 6: 0.18,
@@ -30,22 +42,22 @@ PRIOR_B = {
 REGIMES = ("quiet", "normal", "viral")
 
 
-def sig(x):
+def sigmoid(x):
     if x >= 0:
         return 1.0 / (1.0 + math.exp(-x)) if x < 700 else 1.0
     e = math.exp(x) if x > -700 else 0.0
     return e / (1.0 + e)
 
 
-def clip(x, lo, hi):
+def clamp(x, lo, hi):
     return lo if x < lo else (hi if x > hi else x)
 
 
-def mean(xs):
+def avg(xs):
     return sum(xs) / len(xs) if xs else 0.0
 
 
-def median(xs):
+def med(xs):
     s = sorted(xs)
     n = len(s)
     if n == 0:
@@ -63,30 +75,34 @@ def load_weights():
         return {}
 
 
-# ---------- despike (ChatGPT P4, exact) ----------
+# ---------- despike: isolated-spike winsorisation ----------
 def despike(a):
-    """Isolated-spike winsorisation + edge-spike central cap.
-    Returns the CENTRAL series (momentum features use this one)."""
+    """Return the series with isolated spikes winsorised.
+
+    Interior: a day > 2.5x the median of its neighbours (with both
+    neighbours < 0.6x the day) is capped at 1.5x that median.
+    Edge: a last-day spike (ratio > 2.5 vs previous 3 days, and the
+    3 days before that were flat, hpre < 0.15) is capped at 1.5x the
+    previous-3 median. Momentum features use this cleaned series;
+    the raw last day is still kept as a level feature."""
     n = len(a)
     if n < 3:
         return list(a)
     out = list(a)
-    # Interior isolated spikes: check on the ORIGINAL series, replace at once.
     for t in range(1, n - 1):
         lo = a[max(0, t - 2):t]
         hi = a[t + 1:t + 3]
         if not lo or not hi:
             continue
-        mt = median(lo + hi)
-        rt = (a[t] + 5.0) / (mt + 5.0)
-        if rt > 2.5 and median(lo) < 0.6 * a[t] and median(hi) < 0.6 * a[t]:
+        mt = med(lo + hi)
+        if (a[t] + 5.0) / (mt + 5.0) > 2.5 \
+                and med(lo) < 0.6 * a[t] and med(hi) < 0.6 * a[t]:
             out[t] = min(a[t], 1.5 * mt)
-    # Edge spike on the last day (uses the already-cleaned interior).
     if n >= 4:
-        prev3 = median(out[-4:-1])
+        prev3 = med(out[-4:-1])
         e = (out[-1] + 5.0) / (prev3 + 5.0)
         if n >= 7:
-            prevprev3 = median(out[-7:-4])
+            prevprev3 = med(out[-7:-4])
             hpre = math.log((prev3 + 5.0) / (prevprev3 + 5.0))
             edge = e > 2.5 and hpre < 0.15
         else:
@@ -96,9 +112,11 @@ def despike(a):
     return out
 
 
-# ---------- macro platform features (design section 4.2) ----------
+# ---------- platform macro features (design section 4.2) ----------
 def macro_features(games, nd):
-    """Returns dict with D (M_med), W, M_up, n_macro, or None values."""
+    """Median log-growth of established games (D = M_med), the share
+    growing (W), the share up (M_up). Only defined for 14-day
+    snapshots; ex1 (7 counts) has no macro signal."""
     res = {"D": None, "W": None, "M_up": None, "n_macro": 0}
     if nd != 14:
         return res
@@ -109,11 +127,9 @@ def macro_features(games, nd):
                and sum(g["daily_visits"][:7]) >= 10]
     if not est:
         return res
-    rs = []
-    for g in est:
-        d = g["daily_visits"]
-        rs.append(math.log((sum(d[7:14]) + 10.0) / (sum(d[:7]) + 10.0)))
-    res["D"] = median(rs)
+    rs = [math.log((sum(g["daily_visits"][7:14]) + 10.0) /
+                   (sum(g["daily_visits"][:7]) + 10.0)) for g in est]
+    res["D"] = med(rs)
     res["W"] = sum(1 for r in rs if r > 0.04) / len(rs)
     res["M_up"] = sum(1 for r in rs if r > 0) / len(rs)
     res["n_macro"] = len(est)
@@ -121,24 +137,24 @@ def macro_features(games, nd):
 
 
 def wls_log_slope(a):
-    """WLS slope of ln(a+15) vs time, recency weights 0.85^(L-1-t)."""
-    L = len(a)
-    if L < 2:
+    """Recency-weighted (0.85^t) least-squares slope of ln(a+15)."""
+    n = len(a)
+    if n < 2:
         return 0.0
     ys = [math.log(v + 15.0) for v in a]
-    ws = [0.85 ** (L - 1 - t) for t in range(L)]
+    ws = [0.85 ** (n - 1 - t) for t in range(n)]
     sw = sum(ws)
-    mx = sum(w * t for w, t in zip(ws, range(L))) / sw
+    mx = sum(w * t for w, t in zip(ws, range(n))) / sw
     my = sum(w * y for w, y in zip(ws, ys)) / sw
-    den = sum(w * (t - mx) ** 2 for w, t in zip(ws, range(L)))
+    den = sum(w * (t - mx) ** 2 for w, t in zip(ws, range(n)))
     if den == 0:
         return 0.0
     return sum(w * (t - mx) * (y - my)
-               for w, t, y in zip(ws, range(L), ys)) / den
+               for w, t, y in zip(ws, range(n), ys)) / den
 
 
 def spearman(a):
-    """Spearman rank correlation of values vs time index (avg ranks)."""
+    """Spearman correlation of the series against the time index."""
     n = len(a)
     if n < 3:
         return 0.0
@@ -160,37 +176,38 @@ def spearman(a):
     return num / den if den else 0.0
 
 
-def raw_features(g, w):
-    """Raw (pre-standardisation) features for one game. Returns dict."""
+def game_features(g, w):
+    """Raw (pre-standardisation) features for one game."""
     d = [max(0, int(v)) for v in g.get("daily_visits") or []]
-    nd = len(d)
-    if nd == 0:
+    if not d:
         d = [0]
-        nd = 1
+    nd = len(d)
     age = max(1, int(g.get("days_since_release") or 1))
+    # Active slice: the last L days, L capped by age and series length.
     L = min(age, 14, nd)
     a_raw = d[nd - L:]
     a = despike(a_raw) if w.get("despike", True) else list(a_raw)
     last_day = d[-1]
-    last3 = mean(d[-3:])
-    last7 = mean(d[-7:])
+    last3 = avg(d[-3:])
+    last7 = avg(d[-7:])
     visits = max(0, int(g.get("visits") or 0))
     gap = 100000 - visits
     req = gap / 30.0 if gap > 0 else 0.0
     rate = last7 / req if req > 0 else 0.0
     fbar = w.get("fbar", 0.0525)
     fav = (float(g.get("favorites") or 0) + 400.0 * fbar) / (visits + 400.0)
-    fav = clip(fav, 1e-6, 1 - 1e-6)
+    fav = clamp(fav, 1e-6, 1 - 1e-6)
     u_fav = math.log(fav / (1.0 - fav))
     u_ses = math.log(max(0.0, float(g.get("avg_session_min") or 0)) + 1.0)
+    # Shrinkage for short histories: slope is pulled toward 0 when L is
+    # small (L=1 -> x1/3, L=14 -> x7/8), never zeroed or penalised.
     b_rob = wls_log_slope(a) * (L / (L + 2.0))
-    # Extra candidates (screened pooled AUC): growth14, cv, sp_fade.
-    g14 = ((mean(d[-7:]) + 1.0) / (mean(d[:7]) + 1.0)) if nd >= 14 else 0.0
-    ma = mean(a)
+    g14 = ((avg(d[-7:]) + 1.0) / (avg(d[:7]) + 1.0)) if nd >= 14 else 0.0
+    ma = avg(a)
     cv = ((sum((x - ma) ** 2 for x in a) / len(a)) ** 0.5 / ma) if ma else 0.0
     a1 = max(a[-7:]) if a else 0.0
     sp_fade = 0.8 * max(0.0, math.log((a1 + 15.0) / (a[-1] + 15.0)) - 0.25)
-    f = {
+    return {
         "z_last": math.log(last_day + 1.0),
         "z_last3": math.log(last3 + 1.0),
         "b_rob": b_rob,
@@ -205,17 +222,17 @@ def raw_features(g, w):
         "L": L,
         "last_day": last_day,
     }
-    return f
 
 
-# ---------- scoring ----------
+# ---------- logistic scoring ----------
 def score_games(raws, w):
-    """Standardise + logistic -> (logit_cal, p) per game id.
-    Feature subset comes from weights (lets the harness ablate)."""
+    """Standardise with weights mu/sigma, apply fitted betas, calibrate
+    with (kappa, theta0). Returns {gid: (logit_cal, p)}."""
     mu = w.get("mu", {})
     sg = w.get("sigma", {})
     beta = w.get("beta", {})
-    feats = w.get("feats") or FEATS
+    feats = w.get("feats") or ("z_last", "z_last3", "b_rob", "c_trend",
+                               "z_fav", "z_ses", "z_rate", "age_z")
     b0 = float(beta.get("b0", 0.0))
     kap = float(w.get("kappa", 1.0))
     th0 = float(w.get("theta0", 0.0))
@@ -227,28 +244,27 @@ def score_games(raws, w):
             s = float(sg.get(k, 1.0)) or 1.0
             logit += float(beta.get(k, 0.0)) * (f[k] - m) / s
         lc = kap * (logit - th0)
-        out[gid] = (lc, sig(lc))
+        out[gid] = (lc, sigmoid(lc))
     return out
 
 
-# ---------- regime mixture (ChatGPT P1 sigmoid shape; centres fitted
-# per training fold from measured D/W medians -- the fixed ChatGPT
-# centres (-0.08/0.15) misclassify quiet weeks as normal on practice:
-# quiet D is ~-0.06, normal D ~+0.03. Weights carry the fitted centres;
-# defaults are the ChatGPT values.) ----------
+# ---------- regime mixture ----------
 def regime_posterior(macro, w=None):
+    """Posterior (quiet, normal, viral) from platform drift (D, W).
+
+    Gaussian-likelihood posterior over the per-regime (D, W) means
+    fitted offline (weights regime_mu / regime_sd); falls back to
+    the product-sigmoid when no means are fitted, and to the flat
+    prior (0.40, 0.20, 0.40) when the macro signal is undefined or
+    too thin. A 15% floor keeps the mixture from ever claiming a
+    regime with full confidence."""
     d = macro["D"]
     n = macro["n_macro"]
+    base = (0.40, 0.20, 0.40)
     if d is None or n < 40:
-        return (0.40, 0.20, 0.40)
+        return base
     w = w or {}
     wfrac = macro["W"]
-    base = (0.40, 0.20, 0.40)
-    # Gaussian-likelihood posterior (iteration 2): per-kind (D, W) means
-    # fitted per training fold. D and W separate quiet vs normal with NO
-    # overlap on practice (quiet D <= -0.026 vs normal >= +0.025;
-    # quiet W <= 0.35 vs normal >= 0.47), which the product-sigmoid
-    # underuses. Falls back to the sigmoid when no means are fitted.
     rmu = w.get("regime_mu")
     rsd = w.get("regime_sd")
     if rmu and rsd:
@@ -269,18 +285,18 @@ def regime_posterior(macro, w=None):
     cv = float(w.get("regime_cv", 0.15))
     wq = float(w.get("regime_wq", 0.50))
     wv = float(w.get("regime_wv", 0.55))
-    aq = sig((cq - d) / 0.06) * sig((wq - wfrac) / 0.10)
-    av = sig((d - cv) / 0.06) * sig((wfrac - wv) / 0.10)
+    aq = sigmoid((cq - d) / 0.06) * sigmoid((wq - wfrac) / 0.10)
+    av = sigmoid((d - cv) / 0.06) * sigmoid((wfrac - wv) / 0.10)
     an = (1.0 - aq) * (1.0 - av)
     tot = aq + an + av
     if tot <= 0:
-        return (0.40, 0.20, 0.40)
-    return tuple(0.85 * (aq / tot if i == 0 else an / tot if i == 1 else av / tot)
-                 + 0.15 * base[i] for i in range(3))
+        return base
+    return tuple(0.85 * (aq / tot if i == 0 else an / tot if i == 1
+                         else av / tot) + 0.15 * base[i] for i in range(3))
 
 
 def prior_b(pi, n_elig):
-    """Marginal P(B) over the regime mixture; drop B > n_elig, renormalise."""
+    """Marginal P(B) over the regime mixture; drop B > n_elig."""
     pb = {}
     for r_i, reg in enumerate(REGIMES):
         for b, p in PRIOR_B[reg].items():
@@ -292,7 +308,7 @@ def prior_b(pi, n_elig):
     return {b: p / tot for b, p in pb.items()}
 
 
-# ---------- J(k) optimizer (ChatGPT P5, exact ESP) ----------
+# ---------- J(k) list-length optimizer (ESP over top-10 patterns) ----------
 def _esp(ws, bmax):
     """Elementary symmetric polynomials e_0..e_bmax over weights ws."""
     e = [0.0] * (bmax + 1)
@@ -308,8 +324,9 @@ def _dcg_den(m):
 
 
 def choose_k(scored, pi, w):
-    """scored: list of (gid, logit_cal, p) sorted by p desc, id asc.
-    Returns k in 0..min(10, N)."""
+    """scored: [(gid, logit_cal, p)] sorted by p desc, id asc.
+    Pick k maximising J(k) = mean over bars of P(nDCG_k >= bar),
+    marginalised over P(B); tie-break by E[nDCG], then shorter list."""
     n = len(scored)
     if n == 0:
         return 0
@@ -326,10 +343,8 @@ def choose_k(scored, pi, w):
     e_all = _esp(ws_all, bmax)
     e_tail = _esp(ws_tail, bmax)
     pstar = max(p for _, _, p in scored)
-    # Enumerate all 2^m top patterns; accumulate P(nDCG_k >= bar) per B.
-    # prob_pat[B][k][bar_idx] via direct accumulation.
-    jdist = {}  # (B, k) -> {bar: prob}
-    ekacc = {k: 0.0 for k in range(1, m + 1)}  # E[nDCG_k], marginal over B
+    jdist = {}  # (B, k) -> [P(nDCG_k >= bar) for bar in BARS]
+    ekacc = {k: 0.0 for k in range(1, m + 1)}
     den_cache = {(kk, bb): _dcg_den(min(10, max(kk, bb)))
                  for kk in range(1, m + 1) for bb in pb}
     for mask in range(1 << m):
@@ -340,7 +355,7 @@ def choose_k(scored, pi, w):
                 prod *= ws_top[i]
         if prod == 0.0:
             continue
-        gains = [0.0] * (m + 1)  # gains[k] = sum_{i<=k} z_i/log2(i+1)
+        gains = [0.0] * (m + 1)
         g = 0.0
         for i in range(m):
             if mask >> i & 1:
@@ -367,24 +382,19 @@ def choose_k(scored, pi, w):
                     if ndcg >= bar - 1e-12:
                         d[bi] += pr
                 ekacc[k] += pr * ndcg
-    best = None  # (J, Endcg, -k, k)
+    best = None  # (J, E[nDCG], -k, k)
     for k in range(0, m + 1):
         if k == 0:
             jk, ek = 0.0, 0.0
         else:
-            jk = 0.0
-            ek = 0.0
-            for B, pB in pb.items():
-                d = jdist.get((B, k), (0.0, 0.0, 0.0))
-                jk += sum(d) / 3.0
-                # E[nDCG_k | B] = sum over patterns prob * ndcg; recompute
-                # cheaply from jdist? No: accumulate separately below.
+            jk = sum(sum(jdist.get((B, k), (0.0, 0.0, 0.0))) / 3.0
+                     for B in pb)
             ek = ekacc.get(k, 0.0)
         cand = (jk, ek, -k, k)
         if best is None or cand[:3] > best[:3]:
             best = cand
     k = best[3] if best else min(3, n)
-    # Guards (ChatGPT length rules): singleton only if p* >= 0.80.
+    # Guards: a singleton only when the top game is very likely (p* >= 0.80).
     if k == 1 and n >= 2 and pstar < 0.80:
         k = 2
     if w.get("clamp_k", True) and k > 0:
@@ -403,12 +413,10 @@ def choose_k(scored, pi, w):
 
 # ---------- empty-list gate ----------
 def gate_empty(macro, raws, scored, w):
-    """True -> output []. Default OFF; veto overrides everything.
-    MEASURED (LOSO-1): forecast-ratio conditions (rho_max/rho3/stress)
-    fail in 12/12 practice weeks -- none rho_max 1.90-2.64 vs breakout
-    1.21-4.20, full overlap -- so Stage-1 is D + W only, and Stage-2
-    distance is over z=(D, W) (ChatGPT's 4-dim z is dominated by ln rho
-    and fails 12/12 too)."""
+    """True -> output []. Default OFF; the structural veto overrides
+    everything. Stage 1 is D + W only (forecast-ratio conditions were
+    measured to fail on 12/12 practice weeks); Stage 2 is a distance
+    in z=(D, W) to the reference no-breakout weeks."""
     if not w.get("gate_on", True):
         return False
     if not raws:
@@ -426,7 +434,7 @@ def gate_empty(macro, raws, scored, w):
         return False
     if macro["W"] > float(w.get("w_gate", 0.32)):
         return False
-    # Stage 2: distance to reference snapshots (training fold only).
+    # Stage 2: distance to reference snapshots.
     zrefs = w.get("zero_refs", [])
     brefs = w.get("br_refs", [])
     scale = w.get("ref_scale", [0.08, 0.10])
@@ -446,7 +454,7 @@ def gate_empty(macro, raws, scored, w):
     return d02 <= 0.75 * dp
 
 
-# ---------- main ----------
+# ---------- snapshot ranking ----------
 def rank_snapshot(snap, w):
     games = snap.get("games") or []
     nd = len(games[0].get("daily_visits") or []) if games else 0
@@ -459,7 +467,7 @@ def rank_snapshot(snap, w):
     raws = {}
     for g in elig:
         try:
-            raws[g["id"]] = raw_features(g, w)
+            raws[g["id"]] = game_features(g, w)
         except Exception:
             continue
     if not raws:
@@ -474,13 +482,27 @@ def rank_snapshot(snap, w):
     return [gid for gid, _, _ in scored[:k]]
 
 
+# ---------- entry point ----------
+def discover_case_id(in_dir):
+    """The grader stages exactly one <id>.in per run; find its id.
+    Returns None unless there is exactly one *.in file."""
+    try:
+        names = sorted(f for f in os.listdir(in_dir) if f.endswith(".in"))
+    except Exception:
+        return None
+    return names[0][:-3] if len(names) == 1 else None
+
+
 def main(argv):
-    if len(argv) < 2:
-        sys.stderr.write("usage: main.py <id>\n")
-        return 2
-    cid = argv[1]
     in_dir = os.environ.get("UV_INPUT_DIR") or "/input"
     out_dir = os.environ.get("UV_OUTPUT_DIR") or "/output"
+    # THE v2 FIX (v1 bug: required argv[1] and exited 2 without it,
+    # while the grader always runs `python3 main.py` with no args):
+    # with no argument, discover the case id from /input.
+    cid = argv[1] if len(argv) >= 2 else discover_case_id(in_dir)
+    if not cid:
+        sys.stderr.write("usage: main.py <id>\n")
+        return 2
     ranked = []
     try:
         with open(os.path.join(in_dir, cid + ".in"), "r",
